@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "id": "io.github.mhalpert.ambient",
-  "name": "Ambient",
-  "version": "1.0.1",
+  "name": "Ambient Lighting",
+  "version": "1.0.2",
   "author": "Mike Halpert",
   "license": "MIT",
   "homepage": "https://github.com/mhalpert/omarchy-ambient",
@@ -13,7 +13,7 @@
     "service": "Service.qml"
   },
   "barWidget": {
-    "displayName": "Ambient",
+    "displayName": "Ambient Lighting",
     "description": "Webcam auto brightness and a day/night theme schedule",
     "category": "System",
     "allowMultiple": false,

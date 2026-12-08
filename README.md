@@ -1,9 +1,9 @@
-# Ambient
+# Ambient Lighting
 
 Auto brightness for laptops that don't have an ambient light sensor, and light
 and dark themes that follow the sun. A plugin for [Omarchy](https://omarchy.org).
 
-![The Ambient panel open under its bar icon](preview.png)
+![The Ambient Lighting panel open under its bar icon](preview.png)
 
 A MacBook dims its screen when you turn the lights off because it has a light
 sensor next to the camera. Most PC laptops don't have one, so on Linux the
@@ -40,7 +40,7 @@ at sunrise and your dark theme at sunset.
 omarchy plugin add https://github.com/mhalpert/omarchy-ambient --enable
 ```
 
-That puts the Ambient icon on the right of the bar. Click it for the controls;
+That puts the Ambient Lighting icon on the right of the bar. Click it for the controls;
 both features start switched off.
 
 Updating is `omarchy plugin update io.github.mhalpert.ambient`.
