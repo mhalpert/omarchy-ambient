@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.mhalpert.ambient",
+  "name": "Ambient",
+  "version": "1.0.0",
+  "author": "Mike Halpert",
+  "license": "MIT",
+  "homepage": "https://github.com/mhalpert/omarchy-ambient",
+  "description": "Auto brightness for laptops without an ambient light sensor, using the webcam to read the room, plus light and dark themes that switch at sunrise and sunset.",
+  "kinds": ["bar-widget", "service"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml",
+    "service": "Service.qml"
+  },
+  "barWidget": {
+    "displayName": "Ambient",
+    "description": "Webcam auto brightness and a day/night theme schedule",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
