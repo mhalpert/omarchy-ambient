@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.mhalpert.ambient",
   "name": "Ambient Lighting",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "author": "Mike Halpert",
   "license": "MIT",
   "homepage": "https://github.com/mhalpert/omarchy-ambient",

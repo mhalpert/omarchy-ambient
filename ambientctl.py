@@ -350,69 +350,142 @@ def _ctrl_default(fd, cid):
     return _QUERYCTRL.unpack(buf)[6]
 
 
-def _camera_name(device):
-    """The camera's own name, to tell whether a device node is still the same camera."""
+def _read_sysfs(path):
     try:
-        return Path('/sys/class/video4linux', os.path.basename(device), 'name').read_text().strip()
+        return Path(path).read_text().strip()
     except OSError:
         return ''
 
 
-def restore_camera(interrupted=True):
-    """Give a camera its exposure mode back if a sample was cut short before it could.
+def _fd_identity(fd):
+    """A stable identity for the camera node behind an open descriptor, or ''.
 
-    The record of what to restore is kept until the setting is really back on
-    the same camera, so a camera that is unplugged, asleep or busy is retried
-    later rather than forgotten. Returns True when nothing is left to restore.
+    Taken from the opened device itself, not from its /dev name: where it sits
+    on the bus, which make, model and serial it is, and which of the device's
+    nodes this is. /dev/video0 can become another camera; this cannot.
     """
+    try:
+        rdev = os.fstat(fd).st_rdev
+        node = os.path.realpath(f'/sys/dev/char/{os.major(rdev)}:{os.minor(rdev)}')
+        device = os.path.realpath(os.path.join(node, 'device'))
+    except OSError:
+        return ''
+    if not node.startswith('/sys/devices/') or not device.startswith('/sys/devices/'):
+        return ''
+    parent = os.path.dirname(device)
+    ids = ':'.join(_read_sysfs(os.path.join(parent, name)) for name in ('idVendor', 'idProduct', 'serial'))
+    return f"{device}|{ids}|{_read_sysfs(os.path.join(node, 'index'))}"
+
+
+def _boot_id():
+    return _read_sysfs('/proc/sys/kernel/random/boot_id')
+
+
+def _video_nodes():
+    return sorted(str(p) for p in Path('/dev').glob('video*'))
+
+
+def _owed_restores():
+    """The exposure restores still owed, as a list. Sets aside what cannot be trusted."""
     try:
         text = CAMERA_RESTORE_PATH.read_text(encoding='utf-8')
     except FileNotFoundError:
-        return True
+        return []
     except OSError as e:
         log(f'camera: cannot read the exposure restore record, will retry: {e}')
-        return False
+        return None
     try:
-        saved = json.loads(text)
-        device, mode, name = saved['device'], saved['auto'], saved.get('name', '')
-        if not isinstance(device, str) or isinstance(mode, bool) or not isinstance(mode, int):
-            raise ValueError
-    except (ValueError, KeyError, TypeError):
-        log('camera: dropping an unreadable exposure restore record')
-        return _forget_restore()
-    if not os.path.exists(device):
-        log(f'camera: {device} is not there to give its exposure mode back to; will retry when it returns')
-        return False
-    if name and _camera_name(device) != name:
-        # Another camera now has this node. The one we changed was unplugged,
-        # which resets it, and this one was never ours to change.
-        log(f'camera: {device} is a different camera now; nothing to restore')
-        return _forget_restore()
-    try:
-        fd = os.open(device, os.O_RDWR | os.O_NONBLOCK)
+        raw = json.loads(text)
+    except ValueError:
+        raw = None
+    entries = raw if isinstance(raw, list) else None
+    good = []
+    for entry in entries or []:
+        if (isinstance(entry, dict) and isinstance(entry.get('identity'), str) and entry['identity']
+                and isinstance(entry.get('auto'), int) and not isinstance(entry.get('auto'), bool)
+                and isinstance(entry.get('boot'), str) and isinstance(entry.get('device'), str)):
+            good.append(entry)
+        else:
+            entries = None
+    if entries is None:
+        # A record from an older version, or one we cannot read, does not say
+        # for certain which camera it means. Do not act on it and do not lose
+        # it: put it aside for its owner to look at.
+        aside = CAMERA_RESTORE_PATH.with_name('camera-restore.unverified.json')
         try:
-            _ctrl_set(fd, CID_EXPOSURE_AUTO, mode)
-            restored = _ctrl_get(fd, CID_EXPOSURE_AUTO) == mode
-        finally:
-            os.close(fd)
-    except OSError as e:
-        log(f'camera: could not give {device} its exposure mode back, will retry: {e}')
-        return False
-    if not restored:
-        log(f'camera: {device} did not take its exposure mode back, will retry')
-        return False
-    if interrupted:
-        log(f'camera: gave {device} its exposure mode back after an interrupted reading')
-    return _forget_restore()
+            CAMERA_RESTORE_PATH.replace(aside)
+            log(f'camera: an exposure restore record does not identify its camera, so it was not applied; kept at {aside}. '
+                'If a camera is stuck on manual exposure, unplug it or reboot, then delete that file')
+        except OSError as e:
+            log(f'camera: could not set aside an unverifiable exposure restore record: {e}')
+            return None
+        return []
+    return good
 
 
-def _forget_restore():
+def _save_restores(entries):
     try:
-        CAMERA_RESTORE_PATH.unlink(missing_ok=True)
+        if entries:
+            _write_atomic(CAMERA_RESTORE_PATH, json.dumps(entries))
+        else:
+            CAMERA_RESTORE_PATH.unlink(missing_ok=True)
         return True
     except OSError as e:
-        log(f'camera: could not remove the exposure restore record: {e}')
+        log(f'camera: could not update the exposure restore record: {e}')
         return False
+
+
+def _restore_one(entry, interrupted):
+    """Try one owed restore. True when it is settled, False to keep it and retry."""
+    if entry['boot'] != _boot_id():
+        # The machine has restarted, and with it every camera: nothing of ours is left set.
+        log(f"camera: dropping a restore for {entry['device']} from before the last restart")
+        return True
+    found = False
+    for path in [entry['device']] + [n for n in _video_nodes() if n != entry['device']]:
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            # Identity is checked on the descriptor we are about to write to.
+            if _fd_identity(fd) != entry['identity']:
+                continue
+            found = True
+            _ctrl_set(fd, CID_EXPOSURE_AUTO, entry['auto'])
+            if _ctrl_get(fd, CID_EXPOSURE_AUTO) == entry['auto']:
+                if interrupted:
+                    log(f'camera: gave {path} its exposure mode back after an interrupted reading')
+                return True
+            log(f'camera: {path} did not take its exposure mode back, will retry')
+            return False
+        except OSError as e:
+            log(f'camera: could not give {path} its exposure mode back, will retry: {e}')
+            return False
+        finally:
+            os.close(fd)
+    if not found:
+        log(f"camera: the camera that was at {entry['device']} is not reachable to give its exposure mode back; will retry")
+    return False
+
+
+def restore_camera(interrupted=True):
+    """Give cameras their exposure mode back if a reading was cut short before it could.
+
+    Each owed restore is kept until the setting is confirmed back on the very
+    camera it was taken from, found by identity rather than by /dev name, so a
+    camera that is asleep, busy or away is retried later and a different camera
+    is never touched. Returns True when nothing is left owed.
+    """
+    entries = _owed_restores()
+    if entries is None:
+        return False
+    if not entries:
+        return True
+    remaining = [e for e in entries if not _restore_one(e, interrupted)]
+    if len(remaining) != len(entries) and not _save_restores(remaining):
+        return False
+    return not remaining
 
 
 @contextlib.contextmanager
@@ -424,33 +497,37 @@ def fixed_exposure(device, enabled=True):
     read. With the exposure held still, a brighter room is a brighter picture.
     Yields whether the exposure is held; cameras without the control just are not.
     """
-    fd, previous, held = None, None, False
-    # With an earlier restore still owed, change nothing: taking a new record
-    # now would overwrite the only note of what the camera should go back to.
-    if restore_camera():
-        try:
-            if enabled:
-                fd = os.open(device, os.O_RDWR | os.O_NONBLOCK)
+    fd, changed, held = None, False, False
+    restore_camera()
+    try:
+        if enabled:
+            fd = os.open(device, os.O_RDWR | os.O_NONBLOCK)
+            identity = _fd_identity(fd)
+            owed = _owed_restores()
+            # Hold the exposure only when it can certainly be handed back: the
+            # camera can be identified, and no earlier restore is still owed to
+            # it (a new note would replace the only record of its real mode).
+            if identity and owed is not None and all(e['identity'] != identity for e in owed):
                 mode = _ctrl_get(fd, CID_EXPOSURE_AUTO)
                 if mode == EXPOSURE_MANUAL:
                     held = True  # someone set a fixed exposure on purpose; leave theirs
                 else:
                     exposure = _ctrl_default(fd, CID_EXPOSURE_ABSOLUTE)
-                    _write_atomic(CAMERA_RESTORE_PATH,
-                                  json.dumps({'device': device, 'auto': mode, 'name': _camera_name(device)}))
-                    previous = mode
-                    _ctrl_set(fd, CID_EXPOSURE_AUTO, EXPOSURE_MANUAL)
-                    _ctrl_set(fd, CID_EXPOSURE_ABSOLUTE, exposure)
-                    held = True
-        except (OSError, struct.error):
-            held = False
+                    note = {'identity': identity, 'auto': mode, 'boot': _boot_id(), 'device': device}
+                    if _save_restores(owed + [note]):
+                        changed = True
+                        _ctrl_set(fd, CID_EXPOSURE_AUTO, EXPOSURE_MANUAL)
+                        _ctrl_set(fd, CID_EXPOSURE_ABSOLUTE, exposure)
+                        held = True
+    except (OSError, struct.error):
+        held = False
     try:
         yield held
     finally:
         if fd is not None:
             os.close(fd)
-        if previous is not None:
-            restore_camera(interrupted=False)  # keeps the record, and says so, if it cannot
+        if changed:
+            restore_camera(interrupted=False)  # keeps the note, and says so, if it cannot
 
 
 def sample_luma(device, lock_exposure=True):
