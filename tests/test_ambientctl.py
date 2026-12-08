@@ -218,6 +218,7 @@ class ManualHold(unittest.TestCase):
         fakes = {'STATE_DIR': state, 'RUNTIME_PATH': state / 'runtime.json', 'LOG_PATH': state / 'log',
                  'get_brightness': lambda: self.level, 'set_brightness': self.set_level,
                  'find_camera': lambda setting: '/dev/video0', 'camera_busy': lambda device: False,
+                 'CAMERA_RESTORE_PATH': state / 'camera-restore.json',
                  'sample_luma': self.sample}
         for name, value in fakes.items():
             patcher = mock.patch.object(a, name, value)
@@ -324,10 +325,17 @@ class Exposure(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        self.device = str(Path(self.tmp.name) / 'video0')
+        Path(self.device).touch()
         self.controls = {a.CID_EXPOSURE_AUTO: self.AUTO, a.CID_EXPOSURE_ABSOLUTE: 700}
         self.supported = True
+        self.set_fails = False   # the camera refuses a change (busy, asleep)
+        self.ignores = False     # the camera accepts a change but does not make it
+        self.name = 'Integrated Webcam'
         fakes = {'CAMERA_RESTORE_PATH': Path(self.tmp.name) / 'camera-restore.json',
-                 '_ctrl_get': self.get, '_ctrl_set': self.set, '_ctrl_default': lambda fd, cid: 156}
+                 'LOG_PATH': Path(self.tmp.name) / 'log', 'STATE_DIR': Path(self.tmp.name),
+                 '_ctrl_get': self.get, '_ctrl_set': self.set, '_ctrl_default': lambda fd, cid: 156,
+                 '_camera_name': lambda device: self.name}
         for name, value in fakes.items():
             patcher = mock.patch.object(a, name, value)
             patcher.start()
@@ -339,44 +347,117 @@ class Exposure(unittest.TestCase):
         return self.controls[cid]
 
     def set(self, fd, cid, value):
-        self.controls[cid] = value
+        if self.set_fails:
+            raise OSError(16, 'Device or resource busy')
+        if not self.ignores:
+            self.controls[cid] = value
+
+    def interrupted(self):
+        """The state a reading leaves behind when it is killed half way."""
+        self.controls[a.CID_EXPOSURE_AUTO] = a.EXPOSURE_MANUAL
+        a.CAMERA_RESTORE_PATH.write_text(json.dumps({'device': self.device, 'auto': self.AUTO, 'name': self.name}))
+
+    def record(self):
+        return json.loads(a.CAMERA_RESTORE_PATH.read_text())
+
+    def log_text(self):
+        return a.LOG_PATH.read_text() if a.LOG_PATH.exists() else ''
 
     def test_exposure_is_held_then_handed_back(self):
-        with a.fixed_exposure('/dev/null') as held:
+        with a.fixed_exposure(self.device) as held:
             self.assertTrue(held)
             self.assertEqual(self.controls, {a.CID_EXPOSURE_AUTO: a.EXPOSURE_MANUAL, a.CID_EXPOSURE_ABSOLUTE: 156})
-            self.assertTrue(a.CAMERA_RESTORE_PATH.exists())
+            self.assertEqual(self.record(), {'device': self.device, 'auto': self.AUTO, 'name': self.name})
         self.assertEqual(self.controls[a.CID_EXPOSURE_AUTO], self.AUTO)
         self.assertFalse(a.CAMERA_RESTORE_PATH.exists())
 
     def test_handed_back_even_when_the_sample_fails(self):
         with self.assertRaises(RuntimeError):
-            with a.fixed_exposure('/dev/null'):
+            with a.fixed_exposure(self.device):
                 raise RuntimeError('ffmpeg fell over')
         self.assertEqual(self.controls[a.CID_EXPOSURE_AUTO], self.AUTO)
+        self.assertFalse(a.CAMERA_RESTORE_PATH.exists())
 
     def test_a_camera_already_on_manual_is_left_as_it_is(self):
         self.controls[a.CID_EXPOSURE_AUTO] = a.EXPOSURE_MANUAL
-        with a.fixed_exposure('/dev/null') as held:
+        with a.fixed_exposure(self.device) as held:
             self.assertTrue(held)
         self.assertEqual(self.controls, {a.CID_EXPOSURE_AUTO: a.EXPOSURE_MANUAL, a.CID_EXPOSURE_ABSOLUTE: 700})
+        self.assertFalse(a.CAMERA_RESTORE_PATH.exists())
 
     def test_a_camera_without_the_control_still_samples(self):
         self.supported = False
-        with a.fixed_exposure('/dev/null') as held:
+        with a.fixed_exposure(self.device) as held:
             self.assertFalse(held)
+        self.assertFalse(a.CAMERA_RESTORE_PATH.exists())
 
     def test_switched_off_touches_nothing(self):
-        with a.fixed_exposure('/dev/null', enabled=False) as held:
+        with a.fixed_exposure(self.device, enabled=False) as held:
             self.assertFalse(held)
         self.assertEqual(self.controls[a.CID_EXPOSURE_AUTO], self.AUTO)
 
     def test_an_interrupted_sample_is_repaired_at_the_next_start(self):
-        self.controls[a.CID_EXPOSURE_AUTO] = a.EXPOSURE_MANUAL
-        a.CAMERA_RESTORE_PATH.write_text(json.dumps({'device': '/dev/null', 'auto': self.AUTO}))
-        a.restore_camera()
+        self.interrupted()
+        self.assertTrue(a.restore_camera())
         self.assertEqual(self.controls[a.CID_EXPOSURE_AUTO], self.AUTO)
         self.assertFalse(a.CAMERA_RESTORE_PATH.exists())
+
+    def test_a_restore_that_fails_keeps_its_record_and_is_retried(self):
+        self.interrupted()
+        self.set_fails = True
+        self.assertFalse(a.restore_camera())
+        self.assertEqual(self.record()['auto'], self.AUTO)
+        self.assertIn('will retry', self.log_text())
+        self.set_fails = False
+        self.assertTrue(a.restore_camera())
+        self.assertEqual(self.controls[a.CID_EXPOSURE_AUTO], self.AUTO)
+        self.assertFalse(a.CAMERA_RESTORE_PATH.exists())
+
+    def test_a_missing_camera_keeps_its_record_until_it_returns(self):
+        self.interrupted()
+        os.unlink(self.device)
+        self.assertFalse(a.restore_camera())
+        self.assertTrue(a.CAMERA_RESTORE_PATH.exists())
+        self.assertIn('will retry when it returns', self.log_text())
+        Path(self.device).touch()
+        self.assertTrue(a.restore_camera())
+        self.assertEqual(self.controls[a.CID_EXPOSURE_AUTO], self.AUTO)
+
+    def test_a_restore_the_camera_ignores_is_not_counted_as_done(self):
+        self.interrupted()
+        self.ignores = True
+        self.assertFalse(a.restore_camera())
+        self.assertTrue(a.CAMERA_RESTORE_PATH.exists())
+
+    def test_a_different_camera_on_the_same_node_is_not_touched(self):
+        self.interrupted()
+        self.name = 'Some Other Camera'
+        self.controls[a.CID_EXPOSURE_AUTO] = a.EXPOSURE_MANUAL  # its owner's choice
+        self.assertTrue(a.restore_camera())
+        self.assertEqual(self.controls[a.CID_EXPOSURE_AUTO], a.EXPOSURE_MANUAL)
+        self.assertFalse(a.CAMERA_RESTORE_PATH.exists())
+
+    def test_a_new_reading_never_overwrites_an_owed_restore(self):
+        self.interrupted()
+        self.set_fails = True
+        with a.fixed_exposure(self.device) as held:
+            self.assertFalse(held)
+        self.assertEqual(self.record()['auto'], self.AUTO)  # still the original mode, not "manual"
+
+    def test_handing_back_that_fails_after_a_reading_keeps_the_record(self):
+        with a.fixed_exposure(self.device):
+            self.set_fails = True
+        self.assertEqual(self.record()['auto'], self.AUTO)
+        self.set_fails = False
+        self.assertTrue(a.restore_camera())
+        self.assertEqual(self.controls[a.CID_EXPOSURE_AUTO], self.AUTO)
+
+    def test_an_unreadable_record_is_dropped_not_obeyed(self):
+        for junk in ('not json', '{"device": 5, "auto": 3}', '{"device": "/dev/video0", "auto": "3"}', '[]'):
+            a.CAMERA_RESTORE_PATH.write_text(junk)
+            self.assertTrue(a.restore_camera())
+            self.assertFalse(a.CAMERA_RESTORE_PATH.exists())
+        self.assertEqual(self.controls[a.CID_EXPOSURE_AUTO], self.AUTO)
 
 
 class Geo(unittest.TestCase):

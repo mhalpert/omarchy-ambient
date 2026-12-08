@@ -350,21 +350,69 @@ def _ctrl_default(fd, cid):
     return _QUERYCTRL.unpack(buf)[6]
 
 
-def restore_camera():
-    """Give the camera its auto-exposure back if a sample was cut short before it could."""
-    saved = _read_json(CAMERA_RESTORE_PATH)
-    if not saved:
-        return
+def _camera_name(device):
+    """The camera's own name, to tell whether a device node is still the same camera."""
     try:
-        fd = os.open(str(saved.get('device')), os.O_RDWR | os.O_NONBLOCK)
+        return Path('/sys/class/video4linux', os.path.basename(device), 'name').read_text().strip()
+    except OSError:
+        return ''
+
+
+def restore_camera(interrupted=True):
+    """Give a camera its exposure mode back if a sample was cut short before it could.
+
+    The record of what to restore is kept until the setting is really back on
+    the same camera, so a camera that is unplugged, asleep or busy is retried
+    later rather than forgotten. Returns True when nothing is left to restore.
+    """
+    try:
+        text = CAMERA_RESTORE_PATH.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        return True
+    except OSError as e:
+        log(f'camera: cannot read the exposure restore record, will retry: {e}')
+        return False
+    try:
+        saved = json.loads(text)
+        device, mode, name = saved['device'], saved['auto'], saved.get('name', '')
+        if not isinstance(device, str) or isinstance(mode, bool) or not isinstance(mode, int):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        log('camera: dropping an unreadable exposure restore record')
+        return _forget_restore()
+    if not os.path.exists(device):
+        log(f'camera: {device} is not there to give its exposure mode back to; will retry when it returns')
+        return False
+    if name and _camera_name(device) != name:
+        # Another camera now has this node. The one we changed was unplugged,
+        # which resets it, and this one was never ours to change.
+        log(f'camera: {device} is a different camera now; nothing to restore')
+        return _forget_restore()
+    try:
+        fd = os.open(device, os.O_RDWR | os.O_NONBLOCK)
         try:
-            _ctrl_set(fd, CID_EXPOSURE_AUTO, int(saved.get('auto')))
+            _ctrl_set(fd, CID_EXPOSURE_AUTO, mode)
+            restored = _ctrl_get(fd, CID_EXPOSURE_AUTO) == mode
         finally:
             os.close(fd)
-    except (OSError, TypeError, ValueError):
-        pass
-    with contextlib.suppress(OSError):
-        CAMERA_RESTORE_PATH.unlink()
+    except OSError as e:
+        log(f'camera: could not give {device} its exposure mode back, will retry: {e}')
+        return False
+    if not restored:
+        log(f'camera: {device} did not take its exposure mode back, will retry')
+        return False
+    if interrupted:
+        log(f'camera: gave {device} its exposure mode back after an interrupted reading')
+    return _forget_restore()
+
+
+def _forget_restore():
+    try:
+        CAMERA_RESTORE_PATH.unlink(missing_ok=True)
+        return True
+    except OSError as e:
+        log(f'camera: could not remove the exposure restore record: {e}')
+        return False
 
 
 @contextlib.contextmanager
@@ -377,31 +425,32 @@ def fixed_exposure(device, enabled=True):
     Yields whether the exposure is held; cameras without the control just are not.
     """
     fd, previous, held = None, None, False
-    restore_camera()
-    try:
-        if enabled:
-            fd = os.open(device, os.O_RDWR | os.O_NONBLOCK)
-            mode = _ctrl_get(fd, CID_EXPOSURE_AUTO)
-            if mode == EXPOSURE_MANUAL:
-                held = True  # someone set a fixed exposure on purpose; leave theirs
-            else:
-                exposure = _ctrl_default(fd, CID_EXPOSURE_ABSOLUTE)
-                _write_atomic(CAMERA_RESTORE_PATH, json.dumps({'device': device, 'auto': mode}))
-                previous = mode
-                _ctrl_set(fd, CID_EXPOSURE_AUTO, EXPOSURE_MANUAL)
-                _ctrl_set(fd, CID_EXPOSURE_ABSOLUTE, exposure)
-                held = True
-    except (OSError, struct.error):
-        held = False
+    # With an earlier restore still owed, change nothing: taking a new record
+    # now would overwrite the only note of what the camera should go back to.
+    if restore_camera():
+        try:
+            if enabled:
+                fd = os.open(device, os.O_RDWR | os.O_NONBLOCK)
+                mode = _ctrl_get(fd, CID_EXPOSURE_AUTO)
+                if mode == EXPOSURE_MANUAL:
+                    held = True  # someone set a fixed exposure on purpose; leave theirs
+                else:
+                    exposure = _ctrl_default(fd, CID_EXPOSURE_ABSOLUTE)
+                    _write_atomic(CAMERA_RESTORE_PATH,
+                                  json.dumps({'device': device, 'auto': mode, 'name': _camera_name(device)}))
+                    previous = mode
+                    _ctrl_set(fd, CID_EXPOSURE_AUTO, EXPOSURE_MANUAL)
+                    _ctrl_set(fd, CID_EXPOSURE_ABSOLUTE, exposure)
+                    held = True
+        except (OSError, struct.error):
+            held = False
     try:
         yield held
     finally:
         if fd is not None:
-            if previous is not None:
-                with contextlib.suppress(OSError):
-                    _ctrl_set(fd, CID_EXPOSURE_AUTO, previous)
-                    CAMERA_RESTORE_PATH.unlink()
             os.close(fd)
+        if previous is not None:
+            restore_camera(interrupted=False)  # keeps the record, and says so, if it cannot
 
 
 def sample_luma(device, lock_exposure=True):
@@ -421,7 +470,8 @@ def sample_luma(device, lock_exposure=True):
 
 def cmd_measure(args):
     with fixed_exposure(args.device, not args.auto) as held:
-        print(json.dumps({'luma': _read_luma(args.device), 'held': held}))
+        luma = _read_luma(args.device)
+    print(json.dumps({'luma': luma, 'held': held}))
 
 
 def _read_luma(device):
@@ -548,6 +598,10 @@ class Daemon:
 
     def brightness_tick(self, settings):
         asked = self.sample_now
+        # Retried here on every tick, with auto brightness on or off, until it is done.
+        pending = CAMERA_RESTORE_PATH.exists() and not restore_camera()
+        if pending != bool(self.rt.get('camera_restore_pending')):
+            self.publish(camera_restore_pending=pending)
         if not settings['auto_brightness'] and not asked:
             self.ema = self.baseline = None
             self.publish(brightness_state='off', hold_until=0)
@@ -675,6 +729,7 @@ def cmd_status(_args):
         'daemon_running': daemon_pid() is not None,
         'brightness': get_brightness(),
         'camera': find_camera(settings['camera_device']) or '',
+        'camera_restore_pending': CAMERA_RESTORE_PATH.exists(),
         'theme': theme_plan(settings, runtime),
     }
     print(json.dumps(out))

@@ -111,6 +111,11 @@ a fixed exposure, averages the brightness of a few frames, and gives the camera
 its automatic exposure back. With the exposure held still, a brighter room is a
 brighter picture.
 
+If a reading is cut short before the camera gets its setting back (the helper
+is stopped, the camera is unplugged or goes to sleep), Ambient keeps a note of
+what the camera should return to and retries until it has, logging each
+attempt that could not finish.
+
 A small Python helper does this in the background. The Omarchy shell starts it
 when the plugin is enabled and stops it when the plugin is disabled or removed.
 
