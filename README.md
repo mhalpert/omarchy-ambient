@@ -3,6 +3,8 @@
 Auto brightness for laptops that don't have an ambient light sensor, and light
 and dark themes that follow the sun. A plugin for [Omarchy](https://omarchy.org).
 
+![The Ambient panel open under its bar icon](preview.png)
+
 A MacBook dims its screen when you turn the lights off because it has a light
 sensor next to the camera. Most PC laptops don't have one, so on Linux the
 screen stays wherever you last left it. Ambient uses the one light sensor those
@@ -69,7 +71,7 @@ Click the icon in the bar.
 | Sample now | Takes a reading right away. Also ends a manual hold |
 | Min / Max brightness | The range auto brightness works within |
 | Check every | How often the camera is read, 10 seconds to 5 minutes |
-| Hold manual changes | How long a brightness you set by hand is left alone. 30 minutes by default; "Never" turns the hold off |
+| Manual hold | How long a brightness you set by hand is left alone. 30 minutes by default; "Never" turns the hold off |
 | Day and night themes | Turns the theme schedule on or off |
 | Switch at | Sunrise and sunset, or hours you set |
 | Light theme / Dark theme | Step through your installed themes with the arrows |

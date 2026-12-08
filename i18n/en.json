@@ -6,7 +6,7 @@
   "seconds": "%1s",
   "minutes": "%1 min",
   "never": "Never",
-  "manual_hold": "Hold manual changes",
+  "manual_hold": "Manual hold",
   "status.manual_hold": "You set the brightness, so it stays put until %1. Sample now to resume.",
   "auto_brightness": "Auto brightness",
   "brightness_now": "Brightness",
