@@ -377,7 +377,7 @@ class Exposure(unittest.TestCase):
 
     def interrupted(self):
         """The state a reading leaves behind when it is killed half way."""
-        with mock.patch.object(a, 'restore_camera', lambda interrupted=True: True):
+        with mock.patch.object(a, '_hand_back', lambda fd, note: False):
             with a.fixed_exposure(self.device):
                 pass
         self.assertEqual(self.mode(), a.EXPOSURE_MANUAL)
@@ -456,11 +456,41 @@ class Exposure(unittest.TestCase):
             self.assertTrue(a.restore_camera())
         self.assertEqual(self.owed(), [])
 
-    def test_a_replacement_whose_connection_cannot_be_read_is_not_written_to(self):
+    def test_an_unreadable_connection_writes_nothing_and_keeps_the_record(self):
         self.interrupted()
+        real = self.cams[self.device]['connection']
         self.cams[self.device]['connection'] = None
         with mock.patch.object(a, '_ctrl_set', side_effect=AssertionError('must not write')):
+            self.assertFalse(a.restore_camera())
+        self.assertEqual(len(self.owed()), 1)
+        self.assertIn('cannot confirm', self.log_text())
+        self.cams[self.device]['connection'] = real   # readable again: the same camera
+        self.assertTrue(a.restore_camera())
+        self.assertEqual(self.mode(), self.AUTO)
+        self.assertEqual(self.owed(), [])
+
+    def test_a_camera_plugged_in_after_the_note_is_a_replacement_whatever_its_address(self):
+        self.interrupted()
+        self.cams[self.device]['connection']['since'] = self.now + 3   # inside the 5 s tolerance
+        with mock.patch.object(a, '_ctrl_set', side_effect=AssertionError('must not write')):
             self.assertTrue(a.restore_camera())
+        self.assertEqual(self.owed(), [])
+
+    def test_the_mode_goes_back_through_the_same_open_camera_after_a_reading(self):
+        # Even if nothing about the camera can be looked up any more.
+        with a.fixed_exposure(self.device):
+            self.cams[self.device]['connection'] = None
+            self.cams[self.device]['identity'] = ''
+        self.assertEqual(self.mode(), self.AUTO)
+        self.assertEqual(self.owed(), [])
+
+    def test_handing_back_leaves_other_cameras_notes_alone(self):
+        self.interrupted()
+        self.unplug(self.device)
+        second = self.plug('video2', 'usb1/1-3|046d:0825:C|0')
+        with a.fixed_exposure(second):
+            pass
+        self.assertEqual([e['identity'] for e in self.owed()], ['usb1/1-7|0bda:55bc:A|0'])
 
     def test_the_same_connection_is_restored_days_later_despite_clock_drift(self):
         self.interrupted()
@@ -565,6 +595,19 @@ class Exposure(unittest.TestCase):
         with mock.patch.object(a, '_ctrl_set', side_effect=AssertionError('must not write')):
             self.assertTrue(a.restore_camera())
         self.assertEqual(self.owed(), [])
+
+    def test_an_unreadable_boot_id_keeps_the_record_and_blocks_new_changes(self):
+        self.interrupted()
+        self.boot = ''
+        self.assertFalse(a.restore_camera())
+        self.assertEqual(len(self.owed()), 1)
+        second = self.plug('video2', 'usb1/1-3|046d:0825:C|0')
+        with a.fixed_exposure(second) as held:
+            self.assertFalse(held)
+            self.assertEqual(self.mode(second), self.AUTO)
+        self.boot = 'boot-1'
+        self.assertTrue(a.restore_camera())
+        self.assertEqual(self.mode(), self.AUTO)
 
     def test_a_new_reading_never_overwrites_an_owed_restore(self):
         self.interrupted()

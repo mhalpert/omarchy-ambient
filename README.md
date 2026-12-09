@@ -120,7 +120,8 @@ plugged in, its make, model and serial, and which connection of it this is
 as it is opened. So the setting never lands on a different camera that has
 taken over the same `/dev/video` name, nor on a look-alike plugged into the
 same port: anything connected after the note was written is left alone, since
-unplugging the original already reset it. A camera that cannot be identified
+unplugging the original already reset it. If Ambient cannot tell for certain
+either way, it writes nothing and keeps the note until it can. A camera that cannot be identified
 that far (one that is not USB, for example) is read on automatic exposure
 without the setting being touched at all, which makes its readings less
 accurate.

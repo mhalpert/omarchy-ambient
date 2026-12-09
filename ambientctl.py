@@ -409,12 +409,20 @@ def _uptime():
 
 
 def _same_connection(entry, now):
-    """Is the camera open now the very connection the note was written for?"""
-    if now is None or now['devnum'] != entry['devnum']:
+    """Is the camera open now the very connection the note was written for?
+
+    True or False only when that is certain; None when the connection cannot
+    be read just now, which proves nothing either way.
+    """
+    if now is None:
+        return None
+    if now['devnum'] != entry['devnum']:
         return False
     # The two clocks behind "since" can drift apart a little over a long uptime.
-    slack = 5 + abs(_uptime() - entry['noted']) / 1000.0
-    return abs(now['since'] - entry['since']) <= slack
+    drift = abs(_uptime() - entry['noted']) / 1000.0
+    if now['since'] > entry['noted'] + 1 + drift:
+        return False  # plugged in after the note was written
+    return abs(now['since'] - entry['since']) <= 5 + drift
 
 
 def _boot_id():
@@ -480,7 +488,11 @@ def _save_restores(entries):
 
 def _restore_one(entry, interrupted):
     """Try one owed restore. True when it is settled, False to keep it and retry."""
-    if entry['boot'] != _boot_id():
+    boot = _boot_id()
+    if not boot:
+        log('camera: cannot tell whether the machine has restarted since an exposure change; will retry')
+        return False
+    if entry['boot'] != boot:
         # The machine has restarted, and with it every camera: nothing of ours is left set.
         log(f"camera: dropping a restore for {entry['device']} from before the last restart")
         return True
@@ -494,7 +506,15 @@ def _restore_one(entry, interrupted):
             # Identity is checked on the descriptor we are about to write to.
             if _fd_identity(fd) != entry['identity']:
                 continue
-            if not _same_connection(entry, _fd_connection(fd)):
+            same = _same_connection(entry, _fd_connection(fd))
+            if same is None:
+                # Cannot tell right now whether this is our camera or one put
+                # in its place. Write nothing, and keep the note for later.
+                found = True
+                log(f"camera: cannot confirm {path} is the camera whose exposure was changed; "
+                    'not writing to it, will retry')
+                return False
+            if not same:
                 # Something was plugged in here after the note was written: the
                 # camera itself after being unplugged, or a look-alike in its
                 # place. Unplugging reset ours, and a stranger is not ours to set.
@@ -547,29 +567,30 @@ def fixed_exposure(device, enabled=True):
     read. With the exposure held still, a brighter room is a brighter picture.
     Yields whether the exposure is held; cameras without the control just are not.
     """
-    fd, changed, held = None, False, False
+    fd, note, held = None, None, False
     restore_camera()
     try:
         if enabled:
             fd = os.open(device, os.O_RDWR | os.O_NONBLOCK)
             identity = _fd_identity(fd)
             connection = _fd_connection(fd)
+            boot = _boot_id()
             owed = _owed_restores()
             # Hold the exposure only when it can certainly be handed back: the
             # camera can be identified, down to which connection of it this is
             # so that a replacement is never mistaken for it, and no earlier
             # restore is still owed to it (a new note would replace the only
             # record of its real mode). Otherwise read it as it is.
-            if identity and connection and owed is not None and all(e['identity'] != identity for e in owed):
+            if identity and connection and boot and owed is not None and all(e['identity'] != identity for e in owed):
                 mode = _ctrl_get(fd, CID_EXPOSURE_AUTO)
                 if mode == EXPOSURE_MANUAL:
                     held = True  # someone set a fixed exposure on purpose; leave theirs
                 else:
                     exposure = _ctrl_default(fd, CID_EXPOSURE_ABSOLUTE)
-                    note = {'identity': identity, 'auto': mode, 'boot': _boot_id(), 'device': device,
+                    wrote = {'identity': identity, 'auto': mode, 'boot': boot, 'device': device,
                             'devnum': connection['devnum'], 'since': connection['since'], 'noted': round(_uptime(), 3)}
-                    if _save_restores(owed + [note]):
-                        changed = True
+                    if _save_restores(owed + [wrote]):
+                        note = wrote
                         _ctrl_set(fd, CID_EXPOSURE_AUTO, EXPOSURE_MANUAL)
                         _ctrl_set(fd, CID_EXPOSURE_ABSOLUTE, exposure)
                         held = True
@@ -578,10 +599,32 @@ def fixed_exposure(device, enabled=True):
     try:
         yield held
     finally:
+        if note is not None:
+            _hand_back(fd, note)
         if fd is not None:
             os.close(fd)
-        if changed:
-            restore_camera(interrupted=False)  # keeps the note, and says so, if it cannot
+
+
+def _hand_back(fd, note):
+    """After a reading, put the exposure mode back through the descriptor that changed it.
+
+    The camera is still open, so there is no question of which camera this is.
+    The note is removed only once the mode reads back; otherwise it stays, and
+    restore_camera() retries with its identity checks.
+    """
+    try:
+        _ctrl_set(fd, CID_EXPOSURE_AUTO, note['auto'])
+        back = _ctrl_get(fd, CID_EXPOSURE_AUTO) == note['auto']
+    except OSError as e:
+        log(f"camera: could not give {note['device']} its exposure mode back, will retry: {e}")
+        return False
+    if not back:
+        log(f"camera: {note['device']} did not take its exposure mode back, will retry")
+        return False
+    owed = _owed_restores()
+    if owed is None:
+        return False
+    return _save_restores([e for e in owed if e['identity'] != note['identity']])
 
 
 def sample_luma(device, lock_exposure=True):
