@@ -329,12 +329,15 @@ class Exposure(unittest.TestCase):
         self.dir = Path(self.tmp.name)
         self.cams = {}
         self.boot = 'boot-1'
+        self.now = 1000.0        # seconds since boot
+        self.plugs = 0
         self.set_fails = False   # cameras refuse a change (busy, asleep)
         self.ignores = False     # cameras accept a change but do not make it
         self.device = self.plug('video0', 'usb1/1-7|0bda:55bc:A|0')
         fakes = {'CAMERA_RESTORE_PATH': self.dir / 'camera-restore.json', 'LOG_PATH': self.dir / 'log',
                  'STATE_DIR': self.dir, '_ctrl_get': self.get, '_ctrl_set': self.set,
                  '_ctrl_default': lambda fd, cid: 156, '_fd_identity': lambda fd: self.cam(fd)['identity'],
+                 '_fd_connection': lambda fd: self.cam(fd)['connection'], '_uptime': lambda: self.now,
                  '_boot_id': lambda: self.boot, '_video_nodes': lambda: sorted(self.cams)}
         for name, value in fakes.items():
             patcher = mock.patch.object(a, name, value)
@@ -344,7 +347,9 @@ class Exposure(unittest.TestCase):
     def plug(self, node, identity, mode=None, supported=True):
         path = str(self.dir / node)
         Path(path).touch()
+        self.plugs += 1
         self.cams[path] = {'identity': identity, 'supported': supported,
+                           'connection': {'devnum': self.plugs, 'since': self.now - 60},
                            'controls': {a.CID_EXPOSURE_AUTO: self.AUTO if mode is None else mode,
                                         a.CID_EXPOSURE_ABSOLUTE: 700}}
         return path
@@ -389,7 +394,8 @@ class Exposure(unittest.TestCase):
             self.assertEqual(self.cams[self.device]['controls'],
                              {a.CID_EXPOSURE_AUTO: a.EXPOSURE_MANUAL, a.CID_EXPOSURE_ABSOLUTE: 156})
             self.assertEqual(self.owed(), [{'identity': 'usb1/1-7|0bda:55bc:A|0', 'auto': self.AUTO,
-                                            'boot': 'boot-1', 'device': self.device}])
+                                            'boot': 'boot-1', 'device': self.device,
+                                            'devnum': 1, 'since': 940.0, 'noted': 1000.0}])
         self.assertEqual(self.mode(), self.AUTO)
         self.assertEqual(self.owed(), [])
 
@@ -420,6 +426,58 @@ class Exposure(unittest.TestCase):
             self.assertFalse(held)
             self.assertEqual(self.mode(), self.AUTO)
         self.assertEqual(self.owed(), [])
+
+    def test_a_camera_whose_connection_is_unknown_is_never_changed(self):
+        # Not USB, or the kernel does not say: a replacement could not be told apart.
+        self.cams[self.device]['connection'] = None
+        with a.fixed_exposure(self.device) as held:
+            self.assertFalse(held)
+            self.assertEqual(self.mode(), self.AUTO)
+        self.assertEqual(self.owed(), [])
+
+    def test_a_lookalike_replacement_on_the_same_port_is_not_written_to(self):
+        # No serial, same model, same port, same node: identical in every attribute.
+        self.interrupted()
+        self.unplug(self.device)
+        self.now += 30
+        twin = self.plug('video0', 'usb1/1-7|0bda:55bc:A|0', mode=a.EXPOSURE_MANUAL)
+        self.cams[twin]['connection']['since'] = self.now
+        with mock.patch.object(a, '_ctrl_set', side_effect=AssertionError('must not write')):
+            self.assertTrue(a.restore_camera())
+        self.assertEqual(self.mode(twin), a.EXPOSURE_MANUAL)
+        self.assertEqual(self.owed(), [])
+        self.assertIn('connected after', self.log_text())
+
+    def test_a_replacement_is_caught_by_connection_time_alone(self):
+        self.interrupted()
+        self.now += 30
+        self.cams[self.device]['connection']['since'] = self.now  # same address handed out again
+        with mock.patch.object(a, '_ctrl_set', side_effect=AssertionError('must not write')):
+            self.assertTrue(a.restore_camera())
+        self.assertEqual(self.owed(), [])
+
+    def test_a_replacement_whose_connection_cannot_be_read_is_not_written_to(self):
+        self.interrupted()
+        self.cams[self.device]['connection'] = None
+        with mock.patch.object(a, '_ctrl_set', side_effect=AssertionError('must not write')):
+            self.assertTrue(a.restore_camera())
+
+    def test_the_same_connection_is_restored_days_later_despite_clock_drift(self):
+        self.interrupted()
+        self.now += 3 * 86400
+        self.cams[self.device]['connection']['since'] += 40
+        self.assertTrue(a.restore_camera())
+        self.assertEqual(self.mode(), self.AUTO)
+
+    def test_a_record_without_a_connection_is_set_aside_not_applied(self):
+        # What 1.0.4 wrote.
+        self.cams[self.device]['controls'][a.CID_EXPOSURE_AUTO] = a.EXPOSURE_MANUAL
+        old = json.dumps([{'identity': 'usb1/1-7|0bda:55bc:A|0', 'auto': self.AUTO, 'boot': 'boot-1',
+                           'device': self.device}])
+        a.CAMERA_RESTORE_PATH.write_text(old)
+        self.assertTrue(a.restore_camera())
+        self.assertEqual(self.mode(), a.EXPOSURE_MANUAL)
+        self.assertEqual((self.dir / 'camera-restore.unverified.json').read_text(), old)
 
     def test_switched_off_touches_nothing(self):
         with a.fixed_exposure(self.device, enabled=False) as held:

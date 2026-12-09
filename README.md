@@ -115,10 +115,15 @@ If a reading is cut short before the camera gets its setting back (the helper
 is stopped, the camera is unplugged or goes to sleep), Ambient keeps a note of
 what the camera should return to and retries until it has, logging each
 attempt that could not finish. The note identifies the camera by where it is
-plugged in and its make, model and serial, checked on the device as it is
-opened, so the setting never lands on a different camera that has taken over
-the same `/dev/video` name. A camera that cannot be identified that way is
-read without its exposure being touched at all.
+plugged in, its make, model and serial, and which connection of it this is
+(the USB address and the moment it was plugged in), all checked on the device
+as it is opened. So the setting never lands on a different camera that has
+taken over the same `/dev/video` name, nor on a look-alike plugged into the
+same port: anything connected after the note was written is left alone, since
+unplugging the original already reset it. A camera that cannot be identified
+that far (one that is not USB, for example) is read on automatic exposure
+without the setting being touched at all, which makes its readings less
+accurate.
 
 A small Python helper does this in the background. The Omarchy shell starts it
 when the plugin is enabled and stops it when the plugin is disabled or removed.

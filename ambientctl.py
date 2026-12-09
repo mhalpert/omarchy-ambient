@@ -377,6 +377,46 @@ def _fd_identity(fd):
     return f"{device}|{ids}|{_read_sysfs(os.path.join(node, 'index'))}"
 
 
+def _fd_connection(fd):
+    """Which plugging-in of a USB camera an open descriptor belongs to, or None.
+
+    Two cameras of one model, without serial numbers of their own, look the
+    same in every attribute once one replaces the other on a port. What tells
+    them apart is the connection: the address the kernel gave the device and
+    the moment it was connected. A camera that offers neither (not USB, or the
+    kernel does not say) cannot be told from a replacement at all.
+    """
+    try:
+        rdev = os.fstat(fd).st_rdev
+        device = os.path.realpath(f'/sys/dev/char/{os.major(rdev)}:{os.minor(rdev)}/device')
+    except OSError:
+        return None
+    if not device.startswith('/sys/devices/'):
+        return None
+    parent = os.path.dirname(device)
+    try:
+        devnum = int(_read_sysfs(os.path.join(parent, 'devnum')))
+        connected_ms = int(_read_sysfs(os.path.join(parent, 'power', 'connected_duration')))
+    except ValueError:
+        return None
+    if devnum <= 0 or connected_ms < 0:
+        return None
+    return {'devnum': devnum, 'since': round(_uptime() - connected_ms / 1000.0, 3)}
+
+
+def _uptime():
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
+def _same_connection(entry, now):
+    """Is the camera open now the very connection the note was written for?"""
+    if now is None or now['devnum'] != entry['devnum']:
+        return False
+    # The two clocks behind "since" can drift apart a little over a long uptime.
+    slack = 5 + abs(_uptime() - entry['noted']) / 1000.0
+    return abs(now['since'] - entry['since']) <= slack
+
+
 def _boot_id():
     return _read_sysfs('/proc/sys/kernel/random/boot_id')
 
@@ -403,13 +443,16 @@ def _owed_restores():
     for entry in entries or []:
         if (isinstance(entry, dict) and isinstance(entry.get('identity'), str) and entry['identity']
                 and isinstance(entry.get('auto'), int) and not isinstance(entry.get('auto'), bool)
-                and isinstance(entry.get('boot'), str) and isinstance(entry.get('device'), str)):
+                and isinstance(entry.get('boot'), str) and isinstance(entry.get('device'), str)
+                and isinstance(entry.get('devnum'), int) and not isinstance(entry.get('devnum'), bool)
+                and all(isinstance(entry.get(k), (int, float)) and not isinstance(entry.get(k), bool)
+                        for k in ('since', 'noted'))):
             good.append(entry)
         else:
             entries = None
     if entries is None:
         # A record from an older version, or one we cannot read, does not say
-        # for certain which camera it means. Do not act on it and do not lose
+        # for certain which camera, or which connection of it, it means. Do not act on it and do not lose
         # it: put it aside for its owner to look at.
         aside = CAMERA_RESTORE_PATH.with_name('camera-restore.unverified.json')
         try:
@@ -451,6 +494,13 @@ def _restore_one(entry, interrupted):
             # Identity is checked on the descriptor we are about to write to.
             if _fd_identity(fd) != entry['identity']:
                 continue
+            if not _same_connection(entry, _fd_connection(fd)):
+                # Something was plugged in here after the note was written: the
+                # camera itself after being unplugged, or a look-alike in its
+                # place. Unplugging reset ours, and a stranger is not ours to set.
+                log(f"camera: {path} was connected after the reading that changed its exposure; "
+                    'not writing to it, and the restore is no longer owed')
+                return True
             found = True
             _ctrl_set(fd, CID_EXPOSURE_AUTO, entry['auto'])
             if _ctrl_get(fd, CID_EXPOSURE_AUTO) == entry['auto']:
@@ -503,17 +553,21 @@ def fixed_exposure(device, enabled=True):
         if enabled:
             fd = os.open(device, os.O_RDWR | os.O_NONBLOCK)
             identity = _fd_identity(fd)
+            connection = _fd_connection(fd)
             owed = _owed_restores()
             # Hold the exposure only when it can certainly be handed back: the
-            # camera can be identified, and no earlier restore is still owed to
-            # it (a new note would replace the only record of its real mode).
-            if identity and owed is not None and all(e['identity'] != identity for e in owed):
+            # camera can be identified, down to which connection of it this is
+            # so that a replacement is never mistaken for it, and no earlier
+            # restore is still owed to it (a new note would replace the only
+            # record of its real mode). Otherwise read it as it is.
+            if identity and connection and owed is not None and all(e['identity'] != identity for e in owed):
                 mode = _ctrl_get(fd, CID_EXPOSURE_AUTO)
                 if mode == EXPOSURE_MANUAL:
                     held = True  # someone set a fixed exposure on purpose; leave theirs
                 else:
                     exposure = _ctrl_default(fd, CID_EXPOSURE_ABSOLUTE)
-                    note = {'identity': identity, 'auto': mode, 'boot': _boot_id(), 'device': device}
+                    note = {'identity': identity, 'auto': mode, 'boot': _boot_id(), 'device': device,
+                            'devnum': connection['devnum'], 'since': connection['since'], 'noted': round(_uptime(), 3)}
                     if _save_restores(owed + [note]):
                         changed = True
                         _ctrl_set(fd, CID_EXPOSURE_AUTO, EXPOSURE_MANUAL)
